@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell($dirs = @\\(\"osd\",\"snap\",\"dis\",\"hifb\",\"region\",\"vgs\",\"vo\",\"vdec\",\"tde\",\"traffic_capture\",\"calcflicker\",\"lsc_online_cali\",\"awb_online_calibration\",\"fisheye\"\\); foreach \\($d in $dirs\\) { Write-Host \"=== $d ===\"; Get-ChildItem \"G:\\\\EB-3516DV300-DC-182型开发板\\\\IPC-Camera-main__钦泽成品源码\\\\海思IPC网络监控系统-推流端\\\\$d\" -Depth 0 | Select-Object Mode, Name | Format-Table -AutoSize; Write-Host \"\" })",
+      "Bash(gh repo *)",
+      "Bash(git ls-remote *)",
+      "Bash(git init *)",
+      "Bash(git add *)"
+    ]
+  }
+}

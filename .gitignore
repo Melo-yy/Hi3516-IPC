@@ -1,0 +1,36 @@
+# Object files
+*.o
+*.ko
+*.obj
+*.elf
+*.a
+
+# Executables
+*.exe
+*.app
+*.out
+
+# Build artifacts
+*.bak
+*.d
+*.dep
+*.tmp
+*.swp
+*.swo
+
+# Compiler generated
+*.depend
+*.cmd
+
+# IDE
+.vscode/
+.idea/
+*.user
+*.suo
+
+# OS files
+Thumbs.db
+.DS_Store
+
+# Logs
+*.log
