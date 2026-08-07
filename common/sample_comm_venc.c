@@ -38,6 +38,7 @@ extern "C" {
 #include <time.h>
 #include <dirent.h>
 #include <sys/statvfs.h>
+#include <stdatomic.h>
 
 #include "sample_comm.h"
 
@@ -53,10 +54,14 @@ HI_CHAR* DstBuf = NULL;
 #define TEMP_BUF_LEN 8
 #define MAX_THM_SIZE (64*1024)
 
-int flag_push = 0;
+atomic_int flag_push = 0;
 int flag_getmediainfo = 0;
 EASY_CHANNEL_HANDLE g_channelHandle;
 EASY_RTSPSERVER_MEDIA_INFO_T g_mediaInfo;
+
+/* Protects g_mediaInfo: written by the GetStream thread (param sets), read by
+ * the RTSP callback thread (whole-struct copy at OPEN_STREAM). */
+static pthread_mutex_t g_mediaInfoMutex = PTHREAD_MUTEX_INITIALIZER;
 
 static MP4TrackId video = 0;
 static MP4FileHandle mp4FileHd = NULL;
@@ -80,22 +85,29 @@ int CALLBACK __EasyRtspServer_Callback(EASY_RTSPSERVER_STATE_T serverStatus, con
         // memcpy(mediaInfo->sps, g_mediaInfo.sps, mediaInfo->spsLength);
         // memcpy(mediaInfo->pps, g_mediaInfo.pps, mediaInfo->ppsLength);
         // g_mediaInfo.videoCodec = EASY_SDK_VIDEO_CODEC_H265;
+        pthread_mutex_lock(&g_mediaInfoMutex);
         g_mediaInfo.videoCodec = EASY_SDK_VIDEO_CODEC_H264;
         g_mediaInfo.videoFps = 30;
         g_mediaInfo.videoQueueSize = 4096 * 1024;
         *mediaInfo = g_mediaInfo;
+        pthread_mutex_unlock(&g_mediaInfoMutex);
         EasyRtspServer_CreateChannel(resourceName, &g_channelHandle, NULL);
         *channelHandle = g_channelHandle;
     }
     if (EASY_CHANNEL_START_STREAM == serverStatus)
 	{
         printf("start push\n");
-		flag_push = 0x01;		//开始发送流
+		atomic_store(&flag_push, 0x01);		//开始发送流
+        /* 新客户端开始收流:强制 H.264(通道1)立刻出关键帧,避免从 GOP 中间接入花屏 */
+        if (HI_MPI_VENC_RequestIDR(1, HI_TRUE) != HI_SUCCESS)
+        {
+            SAMPLE_PRT("RequestIDR(1) failed\n");
+        }
 	}
 	if (EASY_CHANNEL_STOP_STREAM == serverStatus)
 	{
         printf("end push\n");
-		flag_push = 0x00;		//停止发送流
+		atomic_store(&flag_push, 0x00);		//停止发送流
 	}
 	else if (EASY_CHANNEL_CLOSE_STREAM == serverStatus)
 	{
@@ -2028,6 +2040,35 @@ HI_S32 SAMPLE_COMM_VENC_QpmapSendFrame(VPSS_GRP VpssGrp,VPSS_CHN VpssChn,VENC_CH
     return pthread_create(&gs_VencQpmapPid, 0, SAMPLE_COMM_QpmapSendFrameProc, (HI_VOID*)&stQpMapSendFramePara);
 }
 
+/* Copy one parameter-set NAL (VPS/SPS/PPS/SEI) into the media-info cache.
+ * The RTSP callback thread copies the whole struct out under the same mutex,
+ * so length and payload must be written together or the reader could see a
+ * torn (length, data) pair. Caller is the GetStream thread. */
+static HI_VOID SAMPLE_COMM_VENC_UpdateMediaParam(HI_U8 *dst, HI_U32 *len,
+                                                 HI_U8 *src, HI_U32 size)
+{
+    pthread_mutex_lock(&g_mediaInfoMutex);
+    *len = size;
+    memcpy(dst, src, size);
+    pthread_mutex_unlock(&g_mediaInfoMutex);
+}
+
+/* Has the first IDR filled the SPS/PPS cache yet? Read under the mutex so the
+ * caller never sees a torn length. Used to defer RTSP startup until a client
+ * can be served valid parameter sets (they are stripped from the realtime
+ * stream, so an empty cache means the client can never decode). */
+static HI_BOOL SAMPLE_COMM_VENC_IsMediaParamReady(void)
+{
+    HI_BOOL bReady = HI_FALSE;
+    pthread_mutex_lock(&g_mediaInfoMutex);
+    if (g_mediaInfo.spsLength > 0 && g_mediaInfo.ppsLength > 0)
+    {
+        bReady = HI_TRUE;
+    }
+    pthread_mutex_unlock(&g_mediaInfoMutex);
+    return bReady;
+}
+
 static HI_VOID SAMPLE_COMM_VENC_SendH265Frame(VENC_STREAM_S *stStream)
 {
     int j;
@@ -2035,28 +2076,32 @@ static HI_VOID SAMPLE_COMM_VENC_SendH265Frame(VENC_STREAM_S *stStream)
     {
         if (stStream->pstPack[j].DataType.enH265EType == H265E_NALU_VPS)
         {
-            g_mediaInfo.vpsLength = stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset;
-            memcpy(g_mediaInfo.vps, stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset, g_mediaInfo.vpsLength);
+            SAMPLE_COMM_VENC_UpdateMediaParam(g_mediaInfo.vps, &g_mediaInfo.vpsLength,
+                stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset,
+                stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset);
         }
         else if (stStream->pstPack[j].DataType.enH265EType == H265E_NALU_SPS)
         {
-            g_mediaInfo.spsLength = stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset;
-            memcpy(g_mediaInfo.sps, stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset, g_mediaInfo.spsLength);
+            SAMPLE_COMM_VENC_UpdateMediaParam(g_mediaInfo.sps, &g_mediaInfo.spsLength,
+                stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset,
+                stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset);
         }
         else if (stStream->pstPack[j].DataType.enH265EType == H265E_NALU_PPS)
         {
-            g_mediaInfo.ppsLength = stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset;
-            memcpy(g_mediaInfo.pps, stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset, g_mediaInfo.ppsLength);
+            SAMPLE_COMM_VENC_UpdateMediaParam(g_mediaInfo.pps, &g_mediaInfo.ppsLength,
+                stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset,
+                stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset);
         }
         else if (stStream->pstPack[j].DataType.enH265EType == H265E_NALU_SEI)
         {
-            g_mediaInfo.seiLength = stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset;
-            memcpy(g_mediaInfo.sei, stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset, g_mediaInfo.seiLength);
+            SAMPLE_COMM_VENC_UpdateMediaParam(g_mediaInfo.sei, &g_mediaInfo.seiLength,
+                stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset,
+                stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset);
         }
         else
         {
             EASY_AV_Frame f;
-            if (flag_push && stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset > 0)
+            if (atomic_load(&flag_push) && stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset > 0)
             {
                 f.pBuffer = stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset;
                 f.u32AVFrameFlag = EASY_SDK_VIDEO_FRAME_FLAG; 
@@ -2083,6 +2128,7 @@ static HI_VOID SAMPLE_COMM_VENC_SendH265Frame(VENC_STREAM_S *stStream)
         }
     }
 }
+// 发送 H.264 帧数据
 static HI_VOID SAMPLE_COMM_VENC_SendH264Frame(VENC_STREAM_S *stStream)
 {
     int j;
@@ -2090,24 +2136,28 @@ static HI_VOID SAMPLE_COMM_VENC_SendH264Frame(VENC_STREAM_S *stStream)
     {
         if (stStream->pstPack[j].DataType.enH264EType == H264E_NALU_SPS)
         {
-            g_mediaInfo.spsLength = stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset;
-            memcpy(g_mediaInfo.sps, stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset, g_mediaInfo.spsLength);
+            SAMPLE_COMM_VENC_UpdateMediaParam(g_mediaInfo.sps, &g_mediaInfo.spsLength,
+                stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset,
+                stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset);
         }
         else if (stStream->pstPack[j].DataType.enH264EType == H264E_NALU_PPS)
         {
-            g_mediaInfo.ppsLength = stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset;
-            memcpy(g_mediaInfo.pps, stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset, g_mediaInfo.ppsLength);
+            SAMPLE_COMM_VENC_UpdateMediaParam(g_mediaInfo.pps, &g_mediaInfo.ppsLength,
+                stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset,
+                stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset);
         }
         else if (stStream->pstPack[j].DataType.enH264EType == H264E_NALU_SEI)
         {
-            g_mediaInfo.seiLength = stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset;
-            memcpy(g_mediaInfo.sei, stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset, g_mediaInfo.seiLength);
+            SAMPLE_COMM_VENC_UpdateMediaParam(g_mediaInfo.sei, &g_mediaInfo.seiLength,
+                stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset,
+                stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset);
         }
         else
         {
             EASY_AV_Frame f;
-            if (flag_push && stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset > 0)
+            if (atomic_load(&flag_push) && stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset > 0)
             {
+                // 填入帧数据
                 f.pBuffer = stStream->pstPack[j].pu8Addr + stStream->pstPack[j].u32Offset;
                 f.u32AVFrameFlag = EASY_SDK_VIDEO_FRAME_FLAG; 
                 f.u32AVFrameLen = stStream->pstPack[j].u32Len - stStream->pstPack[j].u32Offset;
@@ -2149,19 +2199,22 @@ HI_VOID SAMPLE_COMM_VENC_CloseMP4(void)
 #define MP4_MIN_FREE_PCT    10      /* 环形覆盖：磁盘剩余低于 10% 时开始删除最旧文件 */
 
 /*
- * 环形覆盖：基于磁盘剩余容量触发，剩余低于阈值（MP4_MIN_FREE_PCT）时，
- * 删除最旧的 .mp4 文件直到空间恢复。文件名格式为 "YYYY-M-D-H-M-S.mp4"，
- * 字典序等于时间序，无需解析 stat。
- * exclude: 当前正在写入的文件名，防止误删。
+ * Ring cleanup: when free space drops below MP4_MIN_FREE_PCT, delete the
+ * oldest .mp4 files until space is recovered.
+ * "Oldest" is decided by file mtime (stat), NOT by filename: the unpadded
+ * "YYYY-M-D-H-M-S.mp4" names do not sort chronologically (e.g. strcmp says
+ * "2026-10-..." < "2026-8-...").
+ * exclude: basename of the file currently being written; it is never deleted.
  */
 static HI_VOID SAMPLE_COMM_VENC_RingCleanup(const char *exclude)
 {
     struct statvfs sv;
+    struct stat st;
     struct dirent *ent;
     DIR *dir;
-    int loop_guard = 100;   /* 防止异常死循环 */
+    int loop_guard = 100;   /* guard against an abnormal infinite loop */
 
-    /* 如果传了全路径，提取纯文件名用于比较 */
+    /* If a full path is passed, keep only the basename for comparison. */
     const char *exclude_name = exclude;
     if (exclude_name != NULL) {
         const char *slash = strrchr(exclude_name, '/');
@@ -2172,7 +2225,7 @@ static HI_VOID SAMPLE_COMM_VENC_RingCleanup(const char *exclude)
 
     while (loop_guard-- > 0)
     {
-        // 计算剩余百分比
+        /* Percentage of free space */
         double free_pct = (double)sv.f_bavail * 100.0 / sv.f_blocks;
         if (free_pct >= MP4_MIN_FREE_PCT) break;
 
@@ -2180,30 +2233,40 @@ static HI_VOID SAMPLE_COMM_VENC_RingCleanup(const char *exclude)
         if (dir == NULL) return;
 
         char oldest[256] = {0};
+        time_t oldest_mtime = 0;
+        char path[320];
         while ((ent = readdir(dir)) != NULL)
         {
             char *p = strrchr(ent->d_name, '.');
             if (p == NULL || strcasecmp(p, ".mp4") != 0) continue;
             if (exclude_name != NULL && strcmp(ent->d_name, exclude_name) == 0) continue;
-            // 找到最旧的文件
-            if (oldest[0] == '\0' || strcmp(ent->d_name, oldest) < 0)
+
+            /* Judge age by mtime: the unpadded "YYYY-M-D-H-M-S.mp4" name
+             * does NOT sort chronologically. */
+            snprintf(path, sizeof(path), "%s/%s", MP4_SAVE_PATH, ent->d_name);
+            if (stat(path, &st) != 0) continue;
+            // 遍历寻找最早被修改的文件
+            if (oldest[0] == '\0' || st.st_mtime < oldest_mtime)
+            {
                 strncpy(oldest, ent->d_name, sizeof(oldest) - 1);
+                oldest_mtime = st.st_mtime;
+            }
         }
         closedir(dir);
 
-        if (oldest[0] == '\0') break;   /* 没有可删的文件了 */
+        if (oldest[0] == '\0') break;   /* nothing left to delete */
 
-        char path[320];
         snprintf(path, sizeof(path), "%s/%s", MP4_SAVE_PATH, oldest);
         if (unlink(path) == 0)
             printf("[RingCleanup] removed: %s\n", path);
         else
-            break;   /* 删除失败，不再继续 */
+            break;   /* deletion failed, stop */
 
-        statvfs(MP4_SAVE_PATH, &sv);    /* 刷新磁盘状态 */
+        statvfs(MP4_SAVE_PATH, &sv);    /* refresh disk status */
     }
 }
 
+// 将 H.264 流保存为 MP4 文件
 static HI_VOID SAMPLE_COMM_VENC_SaveH264ToMP4(VENC_STREAM_S *stStream)
 {
     uint8_t *pData;
@@ -2230,6 +2293,7 @@ static HI_VOID SAMPLE_COMM_VENC_SaveH264ToMP4(VENC_STREAM_S *stStream)
 			return;
 		}
         SAMPLE_COMM_VENC_RingCleanup(filename);
+        // 设置时间基准
         MP4SetTimeScale(mp4FileHd, 90000);
     }
     
@@ -2272,7 +2336,7 @@ static HI_VOID SAMPLE_COMM_VENC_SaveH264ToMP4(VENC_STREAM_S *stStream)
                 {
                     syncFlag = 0;
                 }
-                //前四个字节为长度
+                //前四个字节为长度 Annex-B → AVCC：把起始码换成 4 字节长度前缀
                 pData[0] = (length - 4) >> 24;
                 pData[1] = (length - 4) >> 16;
                 pData[2] = (length - 4) >> 8;
@@ -2282,9 +2346,10 @@ static HI_VOID SAMPLE_COMM_VENC_SaveH264ToMP4(VENC_STREAM_S *stStream)
             free(pData); 
         }
 
-        if (stStream->u32Seq - offset > 3600)    //1分钟
+        // 1800 / 30fps = 60s, 每60秒关闭一次mp4文件
+        if (stStream->u32Seq - offset > 1800)    
         {
-            offset += 3600;
+            offset += 1800;
             SAMPLE_COMM_VENC_CloseMP4();
             spsFlag = 0;
             ppsFlag = 0;
@@ -2317,6 +2382,10 @@ HI_VOID* SAMPLE_COMM_VENC_GetVencStreamProc(HI_VOID* p)
     VENC_CHN VencChn;
     PAYLOAD_TYPE_E enPayLoadType[VENC_MAX_CHN_NUM];
     VENC_STREAM_BUF_INFO_S stStreamBufInfo[VENC_MAX_CHN_NUM];
+    struct timeval tvRtspBarrier;
+    struct timeval tvNow;
+    HI_BOOL bRtspStarted = HI_FALSE;
+    HI_S32 elapsed_ms;
 
     prctl(PR_SET_NAME, "GetVencStream", 0,0,0);
 
@@ -2385,10 +2454,11 @@ HI_VOID* SAMPLE_COMM_VENC_GetVencStreamProc(HI_VOID* p)
         }
     }
 
-
-    //初始化rtsp
-    EasyRtspServer_Startup(656, "video0", EASY_AUTHENTICATION_TYPE_NONE,  NULL, NULL, __EasyRtspServer_Callback, NULL);
-    printf("rtsp://192.168.5.9:656/video0\n");
+    /* RTSP startup is deferred into the loop below until the first IDR has
+     * filled the SPS/PPS cache (see barrier at the loop bottom). Force the
+     * very first encoded frame to be an IDR so the cache warms in one frame. */
+    HI_MPI_VENC_RequestIDR(1, HI_TRUE);
+    gettimeofday(&tvRtspBarrier, NULL);
     /******************************************
      step 2:  Start to get streams of each channel.
     ******************************************/
@@ -2528,6 +2598,28 @@ HI_VOID* SAMPLE_COMM_VENC_GetVencStreamProc(HI_VOID* p)
                     {
                         fclose(pFile[i]);
                     }
+                }
+            }
+
+            /* Barrier: start listening only once the first IDR has filled the
+             * SPS/PPS cache, so no client can connect before valid parameter
+             * sets exist (they are stripped from the realtime stream). Fall
+             * back after 3 s with a warning if the encoder misbehaves. */
+            if (!bRtspStarted)
+            {
+                gettimeofday(&tvNow, NULL);
+                elapsed_ms = (HI_S32)(tvNow.tv_sec - tvRtspBarrier.tv_sec) * 1000
+                           + (HI_S32)(tvNow.tv_usec - tvRtspBarrier.tv_usec) / 1000;
+                if (SAMPLE_COMM_VENC_IsMediaParamReady() || elapsed_ms > 3000)
+                {
+                    if (elapsed_ms > 3000)
+                    {
+                        SAMPLE_PRT("WARN: SPS/PPS cache not ready after 3s, starting RTSP anyway\n");
+                    }
+                    EasyRtspServer_Startup(656, "video0", EASY_AUTHENTICATION_TYPE_NONE,
+                                           NULL, NULL, __EasyRtspServer_Callback, NULL);
+                    printf("rtsp://192.168.5.9:656/video0\n");
+                    bRtspStarted = HI_TRUE;
                 }
             }
         }
